@@ -56,9 +56,9 @@ inputs:
     default: ${{ github.event.repository.default_branch }}
   oc_version:
     description: |
-      Override oc version, >= 4.0
+      Override oc version, >= 4.0. Leave unset to use the cluster's version.
       Example: 4.18
-    default: "4.18"
+    default: ""
     pattern: '^4\.[0-9]+$'
   repository:
     description: |
@@ -124,16 +124,36 @@ runs:
         triggers: ${{ inputs.triggers }}
         ref: ${{ inputs.diff_branch }}
 
-    - name: Cache OpenShift CLI
-      if: steps.diff.outputs.triggered == 'true' && inputs.oc_version != 'latest'
-      uses: actions/cache@v6
+    - name: Pre-flight cluster version
+      id: preflight
+      if: steps.diff.outputs.triggered == 'true' && inputs.oc_version == ''
+      shell: bash
+      env:
+        SERVER_URL: ${{ inputs.oc_server }}
+        RUNNER_OS: ${{ runner.os }}
+        RUNNER_ARCH: ${{ runner.arch }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        "${ACTION_PATH}/scripts/preflight.sh"
+
+    - name: Restore OpenShift CLI
+      id: oc_cache
+      if: >-
+        steps.diff.outputs.triggered == 'true'
+        && inputs.oc_version != 'latest'
+        && (inputs.oc_version != '' || steps.preflight.outputs.cache_key != '')
+      uses: actions/cache/restore@v6
       with:
         path: /usr/local/bin/oc
-        key: oc-cli-stable-${{ inputs.oc_version }}-${{ runner.os }}-${{ runner.arch }}
+        key: ${{ steps.preflight.outputs.cache_key || format('oc-cli-stable-{0}-{1}-{2}', inputs.oc_version, runner.os, runner.arch) }}
 
     - if: steps.diff.outputs.triggered == 'true'
+      id: login
       env:
-        OC: ${{ format('stable-{0}', inputs.oc_version) }}
+        OC_VERSION: ${{ inputs.oc_version || steps.preflight.outputs.cluster_oc_version || '4.18' }}
+        TRY_CLUSTER_CONSOLE: ${{ inputs.oc_version == '' }}
+        SERVER_URL: ${{ inputs.oc_server }}
+        ACTION_PATH: ${{ github.action_path }}
       shell: bash
       working-directory: /usr/local/bin
       run: |
@@ -163,22 +183,7 @@ runs:
         # Install CLI Tool and Login
         # Check if oc is already installed
         if ! command -v oc &>/dev/null; then
-          URL="https://mirror.openshift.com/pub/openshift-v4/clients/ocp/${OC}/openshift-client-linux.tar.gz"
-          echo "Downloading OpenShift CLI from ${URL}..."
-
-          # Download the archive with timeout limits
-          if ! wget --timeout=15 --tries=3 "${URL}" -qO oc.tar.gz; then
-            echo "Error: Failed to download OpenShift CLI"
-            exit 1
-          fi
-
-          # Extract the oc binary
-          if ! tar -xzf oc.tar.gz oc; then
-            echo "Error: Failed to extract oc binary"
-            rm -f oc.tar.gz
-            exit 1
-          fi
-          rm -f oc.tar.gz
+          "${ACTION_PATH}/scripts/install_oc.sh"
         fi
 
         # OpenShift login with smart retry
@@ -249,9 +254,22 @@ runs:
         fi
 
         # Version for client, kustomize, server and Kubernetes
-        echo -e "\nInput Version: ${{ env.OC }}"
+        echo -e "\nInput Version: ${OC_VERSION}"
         oc version
         echo
+
+    # Not when the pinned fallback was used: it may not match oc_version and would stick under its key
+    - name: Save OpenShift CLI
+      if: >-
+        steps.diff.outputs.triggered == 'true'
+        && inputs.oc_version != 'latest'
+        && (inputs.oc_version != '' || steps.preflight.outputs.cache_key != '')
+        && steps.oc_cache.outputs.cache-hit != 'true'
+        && steps.login.outputs.pinned == 'false'
+      uses: actions/cache/save@v6
+      with:
+        path: /usr/local/bin/oc
+        key: ${{ steps.oc_cache.outputs.cache-primary-key }}
 
     - if: steps.diff.outputs.triggered == 'true'
       uses: actions/checkout@v7
